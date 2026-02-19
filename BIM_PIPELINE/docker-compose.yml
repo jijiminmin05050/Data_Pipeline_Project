@@ -1,0 +1,166 @@
+# BIM Pipeline - Production Docker Compose
+# Complete stack: Airflow + PostgreSQL 
+
+version: '3.8'
+
+x-airflow-common: &airflow-common
+  build: .
+  environment: &airflow-common-env
+    # Airflow Core
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres-airflow:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth'
+    
+    # BIM Database Connection
+    BIM_POSTGRES_HOST: postgres-bim
+    BIM_POSTGRES_PORT: 5432
+    BIM_POSTGRES_DB: bim_database
+    BIM_POSTGRES_USER: bim_user
+    BIM_POSTGRES_PASSWORD: bim_password
+    
+    # API Keys (set these in .env file)
+    GROQ_API_KEY: ${GROQ_API_KEY:-}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    
+    # Email configuration (optional)
+    AIRFLOW__SMTP__SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
+    AIRFLOW__SMTP__SMTP_USER: ${SMTP_USER:-}
+    AIRFLOW__SMTP__SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+    AIRFLOW__SMTP__SMTP_PORT: ${SMTP_PORT:-587}
+    AIRFLOW__SMTP__SMTP_MAIL_FROM: ${SMTP_FROM:-airflow@example.com}
+    
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./config:/opt/airflow/config
+    - ./data:/data
+  
+  user: "${AIRFLOW_UID:-1000}:0"
+  depends_on:
+    postgres-airflow:
+      condition: service_healthy
+    postgres-bim:
+      condition: service_healthy
+
+services:
+  # ==========================================================================
+  # PostgreSQL for Airflow Metadata
+  # ==========================================================================
+  postgres-airflow:
+    image: postgres:14-alpine
+    container_name: bim-postgres-airflow
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-airflow-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 5
+    ports:
+      - "5433:5432"
+    restart: unless-stopped
+
+  # ==========================================================================
+  # PostgreSQL for BIM Data (Your Production Database)
+  # ==========================================================================
+  postgres-bim:
+    image: postgres:14-alpine
+    container_name: bim-postgres-database
+    environment:
+      POSTGRES_USER: bim_user
+      POSTGRES_PASSWORD: bim_password
+      POSTGRES_DB: bim_database
+    volumes:
+      - postgres-bim-data:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bim_user"]
+      interval: 5s
+      retries: 5
+    ports:
+      - "5432:5432"
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Airflow Webserver
+  # ==========================================================================
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: bim-airflow-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Airflow Scheduler
+  # ==========================================================================
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: bim-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  # ==========================================================================
+  # Airflow Init (Run once to setup)
+  # ==========================================================================
+  airflow-init:
+    <<: *airflow-common
+    container_name: bim-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /sources/logs /sources/dags /sources/plugins
+        chown -R "${AIRFLOW_UID:-1000}:0" /sources/{logs,dags,plugins}
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_UPGRADE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+    user: "0:0"
+    volumes:
+      - .:/sources
+
+  # ==========================================================================
+  # Airflow CLI (for manual commands)
+  # ==========================================================================
+  airflow-cli:
+    <<: *airflow-common
+    container_name: bim-airflow-cli
+    profiles:
+      - debug
+    environment:
+      <<: *airflow-common-env
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    command:
+      - bash
+      - -c
+      - airflow
+
+volumes:
+  postgres-airflow-data:
+  postgres-bim-data:
+
+networks:
+  default:
+    name: bim-network
